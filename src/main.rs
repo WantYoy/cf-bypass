@@ -40,6 +40,7 @@ struct SolveRequest {
 
 #[tokio::main]
 async fn main() {
+    let port = listen_port();
     let cache = Arc::new(AssetCache::new());
     let bridge = match bridge::Bridge::start(Arc::clone(&cache)).await {
         Ok(bridge) => bridge,
@@ -52,7 +53,7 @@ async fn main() {
 
     let (tx, rx) = mpsc::channel(QUEUE);
     let store = TaskStore::default();
-    let workers = solve::spawn_workers(rx, store.clone(), bridge.port, bridge.spki_sha256).await;
+    let mut workers = solve::spawn_workers(rx, store.clone(), bridge.port, bridge.spki_sha256).await;
 
     let cleanup = store.clone();
     tokio::spawn(async move {
@@ -69,18 +70,56 @@ async fn main() {
         .route("/health", get(|| async { "ok" }))
         .with_state(App { store, queue: tx });
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080")
-        .await
-        .expect("bind :8080");
-    eprintln!("turnstile api on :8080");
+    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("bind :{port}: {err}");
+            workers.shutdown();
+            std::process::exit(1);
+        }
+    };
+    eprintln!("turnstile api on :{port}");
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
-            let mut workers = workers;
             workers.shutdown();
         })
         .await
         .expect("serve");
+}
+
+fn listen_port() -> u16 {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--port" {
+            let Some(value) = args.next() else {
+                eprintln!("--port needs a number");
+                std::process::exit(2);
+            };
+            return parse_port(&value);
+        }
+        if let Some(value) = arg.strip_prefix("--port=") {
+            return parse_port(value);
+        }
+        eprintln!("unknown argument: {arg}");
+        std::process::exit(2);
+    }
+    if let Ok(value) = std::env::var("CAPTCHA_PORT") {
+        if !value.is_empty() {
+            return parse_port(&value);
+        }
+    }
+    8080
+}
+
+fn parse_port(value: &str) -> u16 {
+    match value.parse::<u16>() {
+        Ok(port) if port != 0 => port,
+        _ => {
+            eprintln!("invalid port: {value}");
+            std::process::exit(2);
+        }
+    }
 }
 
 async fn handle_solve(
