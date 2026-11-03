@@ -109,16 +109,79 @@ struct Snap {
 
 pub struct Workers {
     pids: Vec<u32>,
+    display: Option<std::process::Child>,
 }
 
 impl Workers {
-    pub fn shutdown(&self) {
+    pub fn shutdown(&mut self) {
         for pid in &self.pids {
             unsafe {
                 libc::killpg(*pid as i32, libc::SIGKILL);
             }
         }
+        if let Some(child) = self.display.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
+}
+
+struct Display {
+    name: String,
+    owned: Option<std::process::Child>,
+}
+
+fn display() -> Result<Display, String> {
+    if let Ok(name) = std::env::var("DISPLAY") {
+        if x11_answers(&name) {
+            eprintln!("display {name}");
+            return Ok(Display { name, owned: None });
+        }
+        eprintln!("display {name} did not answer");
+    }
+    let xvfb = which_xvfb()?;
+    let number = 20u16 + (std::process::id() % 80) as u16;
+    let name = format!(":{number}");
+    let child = std::process::Command::new(&xvfb)
+        .args([&name, "-screen", "0", "1280x1024x24", "-nolisten", "tcp", "-ac"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|err| format!("start Xvfb: {err}"))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if x11_answers(&name) {
+            eprintln!("display {name} via {}", xvfb.display());
+            return Ok(Display {
+                name,
+                owned: Some(child),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(format!("Xvfb {name} did not answer"))
+}
+
+fn x11_answers(display: &str) -> bool {
+    std::process::Command::new("xdpyinfo")
+        .arg("-display")
+        .arg(display)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+fn which_xvfb() -> Result<PathBuf, String> {
+    for candidate in ["/usr/bin/Xvfb", "/usr/bin/X11/Xvfb"] {
+        if PathBuf::from(candidate).is_file() {
+            return Ok(PathBuf::from(candidate));
+        }
+    }
+    Err("no X display and Xvfb is not installed".into())
 }
 
 pub async fn spawn_workers(
@@ -127,11 +190,18 @@ pub async fn spawn_workers(
     bridge_port: u16,
     spki: String,
 ) -> Workers {
+    let display = match display() {
+        Ok(display) => display,
+        Err(err) => {
+            eprintln!("display: {err}");
+            std::process::exit(1);
+        }
+    };
     let mut txs = Vec::with_capacity(WORKERS);
     let mut pids = Vec::with_capacity(WORKERS);
     for id in 1..=WORKERS {
         let (tx, rx) = mpsc::channel(8);
-        match launch(id, bridge_port, &spki).await {
+        match launch(id, bridge_port, &spki, &display.name).await {
             Ok((browser, pid)) => {
                 txs.push(tx);
                 pids.push(pid);
@@ -153,15 +223,24 @@ pub async fn spawn_workers(
             next = (next + 1) % txs.len();
         }
     });
-    Workers { pids }
+    Workers {
+        pids,
+        display: display.owned,
+    }
 }
 
-async fn launch(id: usize, bridge_port: u16, spki: &str) -> Result<(Browser, u32), String> {
+async fn launch(
+    id: usize,
+    bridge_port: u16,
+    spki: &str,
+    display: &str,
+) -> Result<(Browser, u32), String> {
     let profile = profile_dir(id)?;
     std::fs::create_dir_all(&profile).map_err(|err| format!("profile dir: {err}"))?;
-    let (mut browser, mut handler) = Browser::launch(browser_config(&profile, bridge_port, spki)?)
-        .await
-        .map_err(|err| format!("launch chrome: {err}"))?;
+    let (mut browser, mut handler) =
+        Browser::launch(browser_config(&profile, bridge_port, spki, display)?)
+            .await
+            .map_err(|err| format!("launch chrome: {err}"))?;
     let pid = browser
         .get_mut_child()
         .and_then(|child| child.inner.id())
@@ -209,15 +288,21 @@ async fn run_tasks(
     }
 }
 
-fn browser_config(profile: &PathBuf, bridge_port: u16, spki: &str) -> Result<BrowserConfig, String> {
+fn browser_config(
+    profile: &PathBuf,
+    bridge_port: u16,
+    spki: &str,
+    display: &str,
+) -> Result<BrowserConfig, String> {
     BrowserConfig::builder()
-        // .new_headless_mode()
         .with_head()
         .no_sandbox()
         .window_size(WIN_W, WIN_H)
         .disable_cache()
         .respect_https_errors()
         .user_data_dir(profile)
+        .env("DISPLAY", display)
+        .arg("--ozone-platform=x11")
         .arg("--disable-blink-features=AutomationControlled")
         .arg("--mute-audio")
         .arg("--disable-notifications")

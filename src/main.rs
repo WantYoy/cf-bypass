@@ -76,6 +76,7 @@ async fn main() {
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
+            let mut workers = workers;
             workers.shutdown();
         })
         .await
