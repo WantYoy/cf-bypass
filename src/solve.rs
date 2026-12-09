@@ -382,9 +382,14 @@ async fn solve(browser: &Browser, target_url: &str, sitekey: &str) -> Result<Str
     .await
     .map_err(|err| format!("viewport: {err}"))?;
 
-    page.goto(target_url)
+    let navigated = page
+        .execute(chromiumoxide::cdp::browser_protocol::page::NavigateParams::new(target_url))
         .await
         .map_err(|err| format!("navigate: {err}"))?;
+    if let Some(err) = navigated.error_text.as_deref() {
+        return Err(format!("navigate: {err}"));
+    }
+
 
     let token = poll_token(&page).await;
     intercept.abort();
